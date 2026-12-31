@@ -1,0 +1,218 @@
+name: bancada
+
+# Mede os testes de um commit fixo do app. Copia os jobs de teste do e2e-suite.yml e do deploy.yml de lá; não constrói imagem,
+# não publica e não usa segredo (só o token deste repositório).
+on:
+  workflow_dispatch:
+    inputs:
+      rodada: { description: 'Nome da rodada', required: true }
+      partes: { description: 'Partes da suíte', type: choice, options: ['32', '72'], default: '32' }
+      workers: { description: 'Workers do Playwright por máquina', type: choice, options: ['2', '3'], default: '2' }
+      grupos: { description: 'Grupos da API (0 = não roda)', type: choice, options: ['0', '4', '10'], default: '0' }
+      sha: { description: 'Commit testado', default: '0fa67ac98d833dadf73b79c5390946c06d6bcde6' }
+
+run-name: ${{ inputs.rodada }} - ${{ inputs.partes }} partes, ${{ inputs.workers }} workers, ${{ inputs.grupos }} grupos da API
+
+permissions:
+  contents: read
+  packages: read
+
+# Uma rodada por vez, para a hora e o pico de cada uma não se misturarem.
+concurrency:
+  group: bancada
+  queue: max
+
+env:
+  ALVO: GustavoToebe/consultoria-app
+
+jobs:
+  preparar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      partes: ${{ steps.p.outputs.partes }}
+      grupos: ${{ steps.p.outputs.grupos }}
+    steps:
+      - id: p
+        env:
+          PARTES: ${{ inputs.partes }}
+          GRUPOS: ${{ inputs.grupos }}
+        run: |
+          echo "partes=[$(seq -s, 1 "$PARTES")]" >> "$GITHUB_OUTPUT"
+          [ "$GRUPOS" = 0 ] && lista= || lista="$(seq -s, 1 "$GRUPOS")"
+          echo "grupos=[$lista]" >> "$GITHUB_OUTPUT"
+
+  conferir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: app/.nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: node scripts/e2e-partes.mjs --conferir ${{ inputs.partes }}
+
+  montar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: app/.nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - uses: ./.github/actions/metro-cache
+        id: metro
+      - name: Exportar a web
+        env:
+          CI: '1'
+        run: node scripts/e2e-exportar.mjs dist-e2e-8099
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.metro.outputs.achou == ''
+        with:
+          path: /tmp/metro-cache
+          key: ${{ steps.metro.outputs.chave }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-web
+          path: app/dist-e2e-8099/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  e2e:
+    needs: [preparar, montar]
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.56.1-noble@sha256:f1e7e01021efd65dd1a2c56064be399f3e4de00fd021ac561325f2bfbb2b837a
+      options: --init --ipc=host
+      env:
+        TZ: UTC
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: ${{ fromJSON(needs.preparar.outputs.partes) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: app/.nvmrc
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-web
+          path: app/dist-e2e-8099
+      - name: Testes de tela (parte ${{ matrix.parte }} de ${{ inputs.partes }})
+        env:
+          CI: '1'
+          E2E_BUILD_PRONTO: '1'
+          PARTE: ${{ matrix.parte }}
+          TOTAL: ${{ inputs.partes }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          set -o noglob
+          lista="$(node scripts/e2e-partes.mjs "$PARTE" "$TOTAL")"
+          mapfile -t args <<< "$lista"
+          npx playwright test "${args[@]}" --workers="$WORKERS"
+
+  api-aquecer: # baixa as dependências uma vez, para os grupos não pedirem todos juntos ao Maven Central
+    needs: preparar
+    if: inputs.grupos != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: api/pom.xml
+          server-id: github
+          server-username-env-var: GITHUB_ACTOR
+          server-password-env-var: GITHUB_TOKEN
+          settings-path: ${{ runner.temp }}/maven
+      - name: Compilar e rodar um teste simples
+        working-directory: api
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: mvn -s "$RUNNER_TEMP/maven/settings.xml" -B -q test -Dtest=ValidadorDaRespostaTest -Dsurefire.failIfNoSpecifiedTests=false
+
+  api:
+    needs: [preparar, api-aquecer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        grupo: ${{ fromJSON(needs.preparar.outputs.grupos) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: api/pom.xml
+          server-id: github
+          server-username-env-var: GITHUB_ACTOR
+          server-password-env-var: GITHUB_TOKEN
+          settings-path: ${{ runner.temp }}/maven
+      - name: Espelho do Docker Hub
+        run: |
+          echo '{"registry-mirrors":["https://mirror.gcr.io"]}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - name: Testes do grupo
+        working-directory: api
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GRUPO: ${{ matrix.grupo }}
+          GRUPOS: ${{ strategy.job-total }}
+          VIGIA_PILHAS_APOS: '900'
+        run: |
+          opcao="$(cd .. && bash .github/scripts/api-grupos.sh selecionar "$GRUPO" "$GRUPOS" "$RUNNER_TEMP/grupo.txt")"
+          bash ../.github/scripts/vigia-dos-testes.sh timeout -k 1m 25m mvn -s "$RUNNER_TEMP/maven/settings.xml" -B -q test "$opcao" -DforkCount=2 -DreuseForks=true "-DargumentosLocais=-Xmx2500m -XX:SoftRefLRUPolicyMSPerMB=50 -XX:+ExitOnOutOfMemoryError"
+          mkdir "$RUNNER_TEMP/saida"
+          ls target/surefire-reports | sed -n 's/^TEST-\(.*\)\.xml$/\1/p' > "$RUNNER_TEMP/saida/classes-$GRUPO.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-grupo-${{ matrix.grupo }}
+          path: ${{ runner.temp }}/saida
+          retention-days: 1
+
+  api-conferir:
+    needs: api
+    if: always() && needs.api.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { repository: '${{ env.ALVO }}', ref: '${{ inputs.sha }}', persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: api-grupo-*
+          path: ${{ runner.temp }}/saida
+          merge-multiple: true
+      - name: Toda classe de teste rodou em algum grupo
+        run: bash .github/scripts/api-grupos.sh conferir "$RUNNER_TEMP/saida"
